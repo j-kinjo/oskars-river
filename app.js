@@ -7402,18 +7402,62 @@ function saveRecipes() {
   try { localStorage.setItem('river_recipes', JSON.stringify(RECIPES)); } catch(e) {}
 }
 
-// A recipe instance = one cook of a template with actual weights recorded
-// recipe.instances = [{date, weights:{ingredientName: grams}, batchWeight, ratio, notes}]
+// A recipe instance = one batch (one cook) of a recipe, with its own editable
+// ingredient list and the weight of each ingredient that went in.
+// recipe.instances = [{id, date, ingredients:[{name,c100,gi,grams}],
+//                      totalWeight, totalCarbs, ratio, ratioBasis:'input', cooked_by}]
+//
+// Carb ratio = total carbs going in ÷ total weight going in (g carbs per g).
+// The served portion's carbs = ratio × weighed portion. No cooked-weight step.
+//
+// Older instances stored {weights:{name:g}, batchWeight, ratio} where ratio
+// was carbs ÷ cooked weight. Those keep their stored ratio until edited.
 
-function calcRecipeRatio(recipe, weights, batchWeight) {
-  // Total carbs from weighed ingredients
-  var totalCarbs = 0;
-  recipe.ingredients.forEach(function(ing) {
-    var g = parseFloat(weights[ing.name]) || 0;
-    totalCarbs += (ing.c100 * g / 100);
+function calcBatchRatio(ings) {
+  var totalCarbs = 0, totalWeight = 0;
+  (ings || []).forEach(function(ing) {
+    var g = parseFloat(ing.grams) || 0;
+    var c = parseFloat(ing.c100) || 0;
+    if (g <= 0) return;
+    totalWeight += g;
+    totalCarbs  += c * g / 100;
   });
-  var ratio = batchWeight > 0 ? totalCarbs / batchWeight : 0;
-  return { totalCarbs: totalCarbs, ratio: ratio };
+  var ratio = totalWeight > 0 ? totalCarbs / totalWeight : 0;
+  return { totalCarbs: totalCarbs, totalWeight: totalWeight, ratio: ratio };
+}
+
+// Back-compat shim: old call signature (recipe, weights) → input-weight ratio
+function calcRecipeRatio(recipe, weights) {
+  var ings = (recipe.ingredients || []).map(function(ing) {
+    return { name: ing.name, c100: ing.c100, gi: ing.gi, grams: (weights || {})[ing.name] || 0 };
+  });
+  return calcBatchRatio(ings);
+}
+
+// Editable ingredient list for an instance (copies — never mutates stored data)
+function _batchIngredients(recipe, inst) {
+  if (inst && inst.ingredients) {
+    return inst.ingredients.map(function(i) {
+      return { name: i.name, c100: i.c100, gi: i.gi || 55, grams: i.grams || 0 };
+    });
+  }
+  var w = (inst && inst.weights) || {};
+  return (recipe.ingredients || []).map(function(i) {
+    return { name: i.name, c100: i.c100, gi: i.gi || 55, grams: w[i.name] || 0 };
+  });
+}
+
+function _batchGI(ings) {
+  var c = 0, gc = 0;
+  (ings || []).forEach(function(i) {
+    var ic = (parseFloat(i.c100) || 0) * (parseFloat(i.grams) || 0) / 100;
+    c += ic; gc += ic * (i.gi || 55);
+  });
+  return c > 0 ? Math.round(gc / c) : 55;
+}
+
+function _batchDateStr(t) {
+  return new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 }
 
 // Get most recent ratio for a recipe
@@ -7789,57 +7833,74 @@ function closeKitchen() {
 // ═══════════════════════════════════════════════════════════════════════
 
 function openRecipeManager() {
-  var ex=document.getElementById('recipe-overlay');
-  if(ex){ex.remove();return;}
-  var el=document.createElement('div');
-  el.id='recipe-overlay';
-  el.style.cssText='position:fixed;inset:0;z-index:90;background:var(--rv-panel-bg);overflow-y:auto;transition:opacity .2s;opacity:0;touch-action:pan-y;-webkit-overflow-scrolling:touch';
-  el.addEventListener('touchstart',function(e){e.stopPropagation();},{passive:true});
-  renderRecipeManager(el);
-  document.body.appendChild(el);
-  requestAnimationFrame(function(){el.style.opacity='1';});
+  renderRecipeManager(_ensureRecipeOverlay());
 }
 
 function closeRecipeManager() {
   var el=document.getElementById('recipe-overlay');
-  if(el){el.style.opacity='0';setTimeout(function(){el.remove();},200);}
+  window._batchEdit=null;
+  if(el){el.id='';el.style.opacity='0';setTimeout(function(){el.remove();},200);}
+}
+
+function _rvEsc(s) {
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+var _RV_MONO  = "font-family:'DM Mono',monospace;";
+var _RV_SERIF = "font-family:'Fraunces',serif;font-style:italic;font-weight:200;";
+var _RV_LABEL = _RV_MONO + 'font-size:8px;letter-spacing:1px;text-transform:uppercase;color:var(--rv-text-muted);';
+var _RV_GOLD_BTN = 'border:1px solid rgba(200,180,60,0.3);background:rgba(200,180,60,0.08);color:rgba(220,200,80,0.9);cursor:pointer;';
+var _RV_PLAIN_BTN = 'border:1px solid var(--rv-panel-border);background:transparent;color:var(--rv-text-muted);cursor:pointer;';
+
+// Create the full-screen cookbook overlay if it isn't already open
+function _ensureRecipeOverlay() {
+  var el = document.getElementById('recipe-overlay');
+  if (el) return el;
+  el = document.createElement('div');
+  el.id = 'recipe-overlay';
+  el.style.cssText = 'position:fixed;inset:0;z-index:90;background:var(--rv-panel-bg);overflow-y:auto;transition:opacity .2s;opacity:0;touch-action:pan-y;-webkit-overflow-scrolling:touch';
+  el.addEventListener('touchstart', function(e){ e.stopPropagation(); }, {passive:true});
+  document.body.appendChild(el);
+  requestAnimationFrame(function(){ el.style.opacity = '1'; });
+  return el;
 }
 
 function renderRecipeManager(el) {
   if(!el) el=document.getElementById('recipe-overlay');
   if(!el) return;
+  window._batchEdit = null;
   var html='<div style="max-width:480px;margin:0 auto;padding:48px 20px 60px">';
   html+='<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:24px">';
-  html+='<div style="font-family:\'Fraunces\',serif;font-style:italic;font-weight:200;font-size:24px;color:rgba(200,180,80,0.9)">recipes</div>';
+  html+='<div style="'+_RV_SERIF+'font-size:24px;color:rgba(200,180,80,0.9)">cookbook</div>';
   html+='<div style="display:flex;gap:8px">';
-  html+='<button onclick="startNewRecipe()" style="padding:8px 14px;border-radius:9px;border:1px solid rgba(200,180,60,0.3);background:rgba(200,180,60,0.07);font-family:\'DM Mono\',monospace;font-size:10px;color:rgba(200,180,70,0.8);cursor:pointer">+ new recipe</button>';
-  html+='<button onclick="closeRecipeManager()" style="padding:8px 12px;border-radius:9px;border:1px solid var(--rv-panel-border);background:transparent;font-family:\'DM Mono\',monospace;font-size:10px;color:var(--rv-text-muted);cursor:pointer">close</button>';
+  html+='<button onclick="startNewRecipe()" style="padding:8px 14px;border-radius:9px;'+_RV_GOLD_BTN+_RV_MONO+'font-size:10px">+ new recipe</button>';
+  html+='<button onclick="closeRecipeManager()" style="padding:8px 12px;border-radius:9px;'+_RV_PLAIN_BTN+_RV_MONO+'font-size:10px">close</button>';
   html+='</div></div>';
 
   if(RECIPES.length===0){
-    html+='<div style="font-family:\'DM Mono\',monospace;font-size:11px;color:var(--rv-close-btn);text-align:center;padding:40px 0">no recipes yet<br><span style="opacity:0.5">add Kaarina\'s specials here</span></div>';
+    html+='<div style="'+_RV_MONO+'font-size:11px;color:var(--rv-close-btn);text-align:center;padding:40px 0">no recipes yet<br><span style="opacity:0.5">add Kaarina\'s specials here</span></div>';
   } else {
     RECIPES.forEach(function(r){
       var ratio=getLatestRatio(r);
       var instances=r.instances||[];
       html+='<div style="padding:16px;border-radius:12px;background:var(--rv-input-bg);border:1px solid rgba(200,180,60,0.15);margin-bottom:12px">';
-      html+='<div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:8px">';
-      html+='<div><div style="font-family:\'Fraunces\',serif;font-weight:200;font-size:18px;color:rgba(220,200,80,0.9)">'+r.name+'</div>';
-      html+='<div style="font-family:\'DM Mono\',monospace;font-size:9px;color:var(--rv-close-btn)">'+r.ingredients.length+' ingredients · '+instances.length+' cook'+(instances.length!==1?'s':'')+'</div></div>';
-      html+='<div style="display:flex;gap:6px">';
-      html+='<button onclick="cookRecipe(\''+r.id+'\')" style="padding:6px 12px;border-radius:8px;border:1px solid rgba(200,180,60,0.3);background:rgba(200,180,60,0.08);font-family:\'DM Mono\',monospace;font-size:9px;color:rgba(200,180,70,0.8);cursor:pointer">cook now</button>';
-      html+='<button onclick="editRecipe(\''+r.id+'\')" style="padding:6px 10px;border-radius:8px;border:1px solid var(--rv-panel-border);background:transparent;font-family:\'DM Mono\',monospace;font-size:9px;color:var(--rv-text-muted);cursor:pointer">edit</button>';
+      html+='<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:8px">';
+      html+='<div><div style="font-family:\'Fraunces\',serif;font-weight:200;font-size:18px;color:rgba(220,200,80,0.9)">'+_rvEsc(r.name)+'</div>';
+      html+='<div style="'+_RV_MONO+'font-size:9px;color:var(--rv-close-btn)">'+r.ingredients.length+' ingredients · '+instances.length+' batch'+(instances.length!==1?'es':'')+'</div></div>';
+      html+='<div style="display:flex;gap:6px;flex-shrink:0">';
+      html+='<button onclick="openBatchEditor(\''+r.id+'\',-1,\'cookbook\')" style="padding:6px 12px;border-radius:8px;'+_RV_GOLD_BTN+_RV_MONO+'font-size:9px">+ new batch</button>';
+      html+='<button onclick="editRecipe(\''+r.id+'\')" style="padding:6px 10px;border-radius:8px;'+_RV_PLAIN_BTN+_RV_MONO+'font-size:9px">edit</button>';
       html+='</div></div>';
       if(ratio){
-        html+='<div style="font-family:\'DM Mono\',monospace;font-size:10px;color:rgba(200,180,70,0.6)">'+ratio.toFixed(3)+'g carbs/g · last cook '+(instances.length>0?new Date(instances[instances.length-1].date).toLocaleDateString('en-GB',{day:'numeric',month:'short'}):'')+'</div>';
+        html+='<div style="'+_RV_MONO+'font-size:10px;color:rgba(200,180,70,0.6)">latest: '+(ratio*100).toFixed(1)+'g carbs per 100g</div>';
       }
-      // Show last 3 instances
       if(instances.length>0){
-        html+='<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px">';
-        instances.slice(-3).reverse().forEach(function(inst){
-          html+='<div style="font-family:\'DM Mono\',monospace;font-size:8px;color:var(--rv-text-dim);padding:3px 7px;border-radius:5px;background:var(--rv-input-bg)">'+
-            new Date(inst.date).toLocaleDateString('en-GB',{day:'numeric',month:'short'})+' · '+inst.ratio.toFixed(3)+'g/g</div>';
-        });
+        html+='<div style="margin-top:8px">';
+        var shown = 0;
+        for (var k=instances.length-1; k>=0 && shown<6; k--, shown++) {
+          html+=_batchRowHTML(r, k, 'openBatchEditor(\''+r.id+'\','+k+',\'cookbook\')', null);
+        }
+        if (instances.length>6) html+='<div style="'+_RV_MONO+'font-size:8px;color:var(--rv-text-dim);padding-top:4px">+ '+(instances.length-6)+' older</div>';
         html+='</div>';
       }
       html+='</div>';
@@ -7847,6 +7908,26 @@ function renderRecipeManager(el) {
   }
   html+='</div>';
   el.innerHTML=html;
+}
+
+// One tappable batch row: date · weight in · carbs · ratio
+function _batchRowHTML(recipe, idx, onclick, editOnclick) {
+  var inst = recipe.instances[idx];
+  var legacy = !inst.ingredients;
+  var bits = [];
+  if (inst.totalWeight) bits.push(Math.round(inst.totalWeight)+'g in');
+  if (inst.totalCarbs)  bits.push(Math.round(inst.totalCarbs)+'g carbs');
+  var h = '<div onclick="'+onclick+'" style="display:flex;align-items:center;gap:8px;padding:9px 10px;margin-top:4px;border-radius:8px;background:var(--rv-input-bg);border:1px solid var(--rv-panel-border);cursor:pointer;touch-action:manipulation">';
+  h += '<div style="flex:1;min-width:0">';
+  h += '<div style="'+_RV_MONO+'font-size:11px;color:var(--rv-text-secondary)">'+_batchDateStr(inst.date)+(legacy?' <span style="font-size:8px;opacity:0.5">(old · cooked weight)</span>':'')+'</div>';
+  if (bits.length) h += '<div style="'+_RV_MONO+'font-size:8px;color:var(--rv-text-dim)">'+bits.join(' · ')+'</div>';
+  h += '</div>';
+  h += '<div style="'+_RV_MONO+'font-size:11px;color:rgba(200,180,70,0.8);white-space:nowrap">'+((inst.ratio||0)*100).toFixed(1)+'g/100g</div>';
+  if (editOnclick) {
+    h += '<button onclick="event.stopPropagation();'+editOnclick+'" style="padding:5px 9px;border-radius:7px;'+_RV_PLAIN_BTN+_RV_MONO+'font-size:9px">edit</button>';
+  }
+  h += '</div>';
+  return h;
 }
 
 function startNewRecipe() {
@@ -7866,68 +7947,95 @@ function showRecipeForm(recipe) {
 
   var html='<div style="max-width:480px;margin:0 auto;padding:48px 20px 60px">';
   html+='<div style="display:flex;align-items:center;gap:12px;margin-bottom:24px">';
-  html+='<button onclick="renderRecipeManager()" style="background:none;border:none;cursor:pointer;font-family:\'DM Mono\',monospace;font-size:10px;color:var(--rv-text-muted);padding:4px">← back</button>';
-  html+='<div style="font-family:\'Fraunces\',serif;font-style:italic;font-weight:200;font-size:22px;color:rgba(200,180,80,0.9)">'+(isNew?'new recipe':'edit recipe')+'</div>';
+  html+='<button onclick="renderRecipeManager()" style="background:none;border:none;cursor:pointer;'+_RV_MONO+'font-size:10px;color:var(--rv-text-muted);padding:4px">← back</button>';
+  html+='<div style="'+_RV_SERIF+'font-size:22px;color:rgba(200,180,80,0.9)">'+(isNew?'new recipe':'edit recipe')+'</div>';
   html+='</div>';
 
-  html+='<div style="margin-bottom:14px"><div style="font-family:\'DM Mono\',monospace;font-size:8px;letter-spacing:1px;text-transform:uppercase;color:var(--rv-text-muted);margin-bottom:5px">recipe name</div>';
-  html+='<input id="recipe-name" type="text" value="'+(recipe?recipe.name:'')+'" placeholder="e.g. Kaarina\'s Macaroni Laatikko" autocorrect="off" style="width:100%;padding:11px 14px;border-radius:9px;border:1px solid rgba(200,180,60,0.2);background:rgba(200,180,60,0.05);font-family:\'DM Mono\',monospace;font-size:13px;color:var(--rv-text-secondary);outline:none;box-sizing:border-box"></div>';
+  html+='<div style="margin-bottom:14px"><div style="'+_RV_LABEL+'margin-bottom:5px">recipe name</div>';
+  html+='<input id="recipe-name" type="text" value="'+_rvEsc(recipe?recipe.name:'')+'" placeholder="e.g. Kaarina\'s Macaroni Laatikko" autocorrect="off" style="width:100%;padding:11px 14px;border-radius:9px;border:1px solid rgba(200,180,60,0.2);background:rgba(200,180,60,0.05);'+_RV_MONO+'font-size:13px;color:var(--rv-text-secondary);outline:none;box-sizing:border-box"></div>';
 
-  html+='<div style="margin-bottom:14px"><div style="font-family:\'DM Mono\',monospace;font-size:8px;letter-spacing:1px;text-transform:uppercase;color:var(--rv-text-muted);margin-bottom:6px">carb ingredients <span style="opacity:0.5">(skip zero-carb items like meat, eggs)</span></div>';
-  html+='<div id="recipe-ings">';
-  ings.forEach(function(ing,i){
-    html+=recipeIngRow(i,ing.name,ing.c100,ing.gi);
-  });
-  html+='</div>';
+  html+='<div style="margin-bottom:14px"><div style="'+_RV_LABEL+'margin-bottom:6px">ingredients <span style="opacity:0.5">(include zero-carb ones too — meat, veg, water)</span></div>';
+  html+='<div id="recipe-ings"></div>';
   html+='<div style="position:relative;margin-top:8px">';
-  html+='<input id="recipe-ing-search" type="text" placeholder="search to add ingredient..." autocomplete="off" autocorrect="off" oninput="searchRecipeIng(this.value)" style="width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--rv-panel-border);background:var(--rv-input-bg);font-family:\'DM Mono\',monospace;font-size:12px;color:var(--rv-text-secondary);outline:none;box-sizing:border-box">';
-  html+='<div id="recipe-ing-results" style="display:none;position:absolute;top:100%;left:0;right:0;z-index:50;background:rgba(15,20,35,0.99);border:1px solid var(--rv-panel-border);border-radius:9px;max-height:160px;overflow-y:auto;margin-top:4px"></div>';
+  html+='<input id="recipe-ing-search" type="text" placeholder="search to add ingredient..." autocomplete="off" autocorrect="off" oninput="searchRecipeIng(this.value)" style="width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--rv-panel-border);background:var(--rv-input-bg);'+_RV_MONO+'font-size:12px;color:var(--rv-text-secondary);outline:none;box-sizing:border-box">';
+  html+='<div id="recipe-ing-results" style="display:none;position:absolute;top:100%;left:0;right:0;z-index:50;background:rgba(15,20,35,0.99);border:1px solid var(--rv-panel-border);border-radius:9px;max-height:200px;overflow-y:auto;margin-top:4px"></div>';
   html+='</div></div>';
 
-  html+='<div style="font-family:\'DM Mono\',monospace;font-size:9px;color:var(--rv-close-btn);margin-bottom:16px;line-height:1.7">';
-  html+='When you cook, you\'ll enter the actual weight of each ingredient. The app calculates total carbs, you weigh the finished dish, and it works out the ratio (g carbs per g of dish).</div>';
+  html+='<div style="'+_RV_MONO+'font-size:9px;color:var(--rv-close-btn);margin-bottom:16px;line-height:1.7">';
+  html+='Each time you cook, start a new batch and weigh each ingredient as it goes in. The app adds up the carbs and the total weight going in to get the ratio, then uses that ratio on the portion you serve. No need to weigh the cooked dish.</div>';
 
   html+='<div style="display:flex;gap:8px">';
-  html+='<button onclick="saveRecipeForm(\''+encodeURIComponent(recipe?recipe.id:'')+'\','+isNew+')" style="flex:1;padding:12px;border-radius:10px;border:1px solid rgba(200,180,60,0.3);background:rgba(200,180,60,0.08);font-family:\'Fraunces\',serif;font-style:italic;font-weight:200;font-size:16px;color:rgba(220,200,80,0.9);cursor:pointer">save recipe</button>';
-  if(!isNew) html+='<button onclick="deleteRecipe(\''+recipe.id+'\')" style="padding:12px 16px;border-radius:10px;border:1px solid rgba(200,60,60,0.2);background:transparent;font-family:\'DM Mono\',monospace;font-size:10px;color:rgba(200,80,80,0.5);cursor:pointer">delete</button>';
-  html+='<button onclick="renderRecipeManager()" style="padding:12px 14px;border-radius:10px;border:1px solid var(--rv-panel-border);background:transparent;font-family:\'DM Mono\',monospace;font-size:10px;color:var(--rv-close-btn);cursor:pointer">cancel</button>';
+  html+='<button onclick="saveRecipeForm(\''+encodeURIComponent(recipe?recipe.id:'')+'\','+isNew+')" style="flex:1;padding:12px;border-radius:10px;'+_RV_GOLD_BTN+_RV_SERIF+'font-size:16px">save recipe</button>';
+  if(!isNew) html+='<button onclick="deleteRecipe(\''+recipe.id+'\')" style="padding:12px 16px;border-radius:10px;border:1px solid rgba(200,60,60,0.2);background:transparent;'+_RV_MONO+'font-size:10px;color:rgba(200,80,80,0.5);cursor:pointer">delete</button>';
+  html+='<button onclick="renderRecipeManager()" style="padding:12px 14px;border-radius:10px;'+_RV_PLAIN_BTN+_RV_MONO+'font-size:10px">cancel</button>';
   html+='</div></div>';
 
   el.innerHTML=html;
-  window._recipeIngredients = ings.slice(); // working copy
+  window._recipeIngredients = ings.map(function(i){ return {name:i.name, c100:i.c100, gi:i.gi||55}; }); // working copy
+  _renderRecipeIngs();
+}
+
+function _renderRecipeIngs() {
+  var box = document.getElementById('recipe-ings');
+  if (!box) return;
+  box.innerHTML = (window._recipeIngredients||[]).map(function(ing, i){
+    return recipeIngRow(i, ing.name, ing.c100, ing.gi);
+  }).join('');
 }
 
 function recipeIngRow(i, name, c100, gi) {
   return '<div id="ring-'+i+'" style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid rgba(255,255,255,0.05)">' +
-    '<div style="flex:1;font-family:\'DM Mono\',monospace;font-size:11px;color:var(--rv-text-secondary)">'+name+'</div>' +
-    '<div style="font-family:\'DM Mono\',monospace;font-size:10px;color:rgba(62,180,120,0.6)">'+c100+'g/100g</div>' +
+    '<div style="flex:1;'+_RV_MONO+'font-size:11px;color:var(--rv-text-secondary)">'+_rvEsc(name)+'</div>' +
+    '<div style="'+_RV_MONO+'font-size:10px;color:rgba(62,180,120,0.6)">'+c100+'g/100g</div>' +
     '<button onclick="removeRecipeIng('+i+')" style="background:none;border:none;cursor:pointer;color:var(--rv-text-dim);font-size:15px;padding:0 4px">×</button>' +
   '</div>';
+}
+
+// Shared ingredient search: any library food (zero-carb included) + "add as typed"
+function _ingSearchHTML(q, pickFn, customFn) {
+  var ql = q.toLowerCase();
+  var matches = FOOD_LIBRARY.filter(function(f){ return f.name.toLowerCase().indexOf(ql)>=0; }).slice(0,8);
+  window._ingSearchMatches = matches;
+  var h = matches.map(function(f, k){
+    return '<div onclick="'+pickFn+'('+k+')" style="padding:9px 12px;cursor:pointer;border-bottom:1px solid rgba(255,255,255,0.05);display:flex;justify-content:space-between">' +
+      '<div style="'+_RV_MONO+'font-size:11px;color:var(--rv-text-secondary)">'+_rvEsc(f.name)+'</div>' +
+      '<div style="'+_RV_MONO+'font-size:10px;color:rgba(62,180,120,0.5)">'+f.c100+'g/100g</div>' +
+    '</div>';
+  }).join('');
+  var exact = matches.some(function(f){ return f.name.toLowerCase()===ql; });
+  if (!exact) {
+    h += '<div onclick="'+customFn+'()" style="padding:9px 12px;cursor:pointer;'+_RV_MONO+'font-size:10px;color:rgba(130,160,220,0.7)">+ add &#8220;'+_rvEsc(q)+'&#8221; · set its carbs/100g</div>';
+  }
+  return h;
 }
 
 function searchRecipeIng(q) {
   var res=document.getElementById('recipe-ing-results');
   if(!q||q.length<1){res.style.display='none';return;}
-  var all=FOOD_LIBRARY.slice();
-  var matches=all.filter(function(f){return f.name.toLowerCase().indexOf(q.toLowerCase())>=0&&f.c100>0;}).slice(0,8);
-  if(matches.length===0){res.style.display='none';return;}
   res.style.display='block';
-  res.innerHTML=matches.map(function(f){
-    return '<div onclick="addRecipeIng(\''+f.name.replace(/'/g,"\\'")+'\','+f.c100+','+(f.gi||55)+')" style="padding:9px 12px;cursor:pointer;border-bottom:1px solid rgba(255,255,255,0.05);display:flex;justify-content:space-between">' +
-      '<div style="font-family:\'DM Mono\',monospace;font-size:11px;color:var(--rv-text-secondary)">'+f.name+'</div>' +
-      '<div style="font-family:\'DM Mono\',monospace;font-size:10px;color:rgba(62,180,120,0.5)">'+f.c100+'g/100g</div>' +
-    '</div>';
-  }).join('');
+  res.innerHTML=_ingSearchHTML(q, 'pickRecipeIng', 'addRecipeIngCustom');
+}
+
+function pickRecipeIng(k) {
+  var f = (window._ingSearchMatches||[])[k];
+  if (f) addRecipeIng(f.name, f.c100, f.gi);
+}
+
+function addRecipeIngCustom() {
+  var inp=document.getElementById('recipe-ing-search');
+  var name=(inp&&inp.value||'').trim();
+  if(!name) return;
+  var c=prompt('carbs per 100g for "'+name+'" (0 for meat, eggs, water…)', '0');
+  if(c===null) return;
+  var c100=parseFloat(c);
+  if(isNaN(c100)||c100<0||c100>100){showToast('carbs/100g must be 0–100');return;}
+  addRecipeIng(name, c100, _giFromNameRegex(name));
 }
 
 function addRecipeIng(name, c100, gi) {
   if (!window._recipeIngredients) window._recipeIngredients=[];
   window._recipeIngredients.push({name:name, c100:c100, gi:gi||55});
-  var container=document.getElementById('recipe-ings');
-  if(container){
-    var i=window._recipeIngredients.length-1;
-    container.insertAdjacentHTML('beforeend', recipeIngRow(i,name,c100,gi||55));
-  }
+  _renderRecipeIngs();
   var inp=document.getElementById('recipe-ing-search');
   if(inp) inp.value='';
   document.getElementById('recipe-ing-results').style.display='none';
@@ -7935,8 +8043,7 @@ function addRecipeIng(name, c100, gi) {
 
 function removeRecipeIng(i) {
   if(window._recipeIngredients) window._recipeIngredients.splice(i,1);
-  var el=document.getElementById('ring-'+i);
-  if(el) el.remove();
+  _renderRecipeIngs();
 }
 
 function saveRecipeForm(encodedId, isNew) {
@@ -7959,110 +8066,312 @@ function saveRecipeForm(encodedId, isNew) {
 }
 
 function deleteRecipe(id) {
+  var r=RECIPES.find(function(r){return r.id===id;});
+  if(r && !confirm('Delete "'+r.name+'" and all its batches?')) return;
   var idx=RECIPES.findIndex(function(r){return r.id===id;});
   if(idx>=0) RECIPES.splice(idx,1);
   saveRecipes();
   renderRecipeManager();
 }
 
-// Cook a recipe — open the cook session to enter actual weights
+// Kept for older callers: "cook now" = start a new batch
 function cookRecipe(id) {
-  var recipe=RECIPES.find(function(r){return r.id===id;});
+  openBatchEditor(id, -1, 'cookbook');
+}
+
+// ── BATCH EDITOR ────────────────────────────────────────────────────────
+// Open a batch (instance) of a recipe to edit its ingredients and amounts.
+//   instIdx = -1 → new batch, prefilled from the latest batch (or the recipe)
+//   from    = 'cookbook' (back → cookbook) | 'meal' (save → add to meal)
+function openBatchEditor(recipeId, instIdx, from) {
+  var recipe=RECIPES.find(function(r){return r.id===recipeId;});
   if(!recipe) return;
+  var insts = recipe.instances || [];
+  var inst  = instIdx>=0 ? insts[instIdx] : null;
+  var base  = inst || (insts.length ? insts[insts.length-1] : null);
+  window._batchEdit = {
+    recipeId: recipeId,
+    instIdx:  inst ? instIdx : -1,
+    from:     from || 'cookbook',
+    ings:     _batchIngredients(recipe, base),
+    prefillFrom: (!inst && base) ? base.date : null,
+    legacy:   !!(inst && !inst.ingredients),
+  };
+  _ensureRecipeOverlay();
+  renderBatchEditor();
+}
+
+function renderBatchEditor() {
   var el=document.getElementById('recipe-overlay');
-  if(!el) return;
+  var be=window._batchEdit;
+  if(!el||!be) return;
+  var recipe=RECIPES.find(function(r){return r.id===be.recipeId;});
+  if(!recipe) return;
+  var isNew = be.instIdx<0;
+  var inst  = isNew ? null : recipe.instances[be.instIdx];
+  var inputCss = 'padding:8px;border-radius:8px;'+_RV_MONO+'font-size:13px;text-align:right;outline:none;box-sizing:border-box;';
 
   var html='<div style="max-width:480px;margin:0 auto;padding:48px 20px 60px">';
   html+='<div style="display:flex;align-items:center;gap:12px;margin-bottom:6px">';
-  html+='<button onclick="renderRecipeManager()" style="background:none;border:none;cursor:pointer;font-family:\'DM Mono\',monospace;font-size:10px;color:var(--rv-text-muted);padding:4px">← back</button>';
-  html+='<div style="font-family:\'Fraunces\',serif;font-style:italic;font-weight:200;font-size:22px;color:rgba(200,180,80,0.9)">'+recipe.name+'</div>';
+  html+='<button onclick="_batchBack()" style="background:none;border:none;cursor:pointer;'+_RV_MONO+'font-size:10px;color:var(--rv-text-muted);padding:4px">← back</button>';
+  html+='<div style="'+_RV_SERIF+'font-size:22px;color:rgba(200,180,80,0.9)">'+_rvEsc(recipe.name)+'</div>';
   html+='</div>';
-  html+='<div style="font-family:\'DM Mono\',monospace;font-size:9px;color:var(--rv-close-btn);margin-bottom:24px">weigh each ingredient as you add it</div>';
+  html+='<div style="'+_RV_MONO+'font-size:10px;color:rgba(200,180,70,0.7);margin-bottom:6px">'+(isNew?'new batch · today':'batch · '+_batchDateStr(inst.date))+'</div>';
+  html+='<div style="'+_RV_MONO+'font-size:9px;color:var(--rv-close-btn);margin-bottom:18px;line-height:1.6">';
+  if (isNew && be.prefillFrom) html+='amounts copied from the '+_batchDateStr(be.prefillFrom)+' batch — change anything that\'s different.<br>';
+  html+='weigh everything that goes in, zero-carb items too. carbs are worked out from the total weight going in.';
+  if (be.legacy) html+='<br><span style="color:rgba(255,170,80,0.75)">older batch: only carb ingredients were recorded and the ratio used the cooked weight. add the other ingredients before saving, or the ratio will come out too high.</span>';
+  html+='</div>';
 
-  // Ingredient weight inputs
-  html+='<div style="margin-bottom:16px">';
-  recipe.ingredients.forEach(function(ing,i){
-    html+='<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.05)">';
-    html+='<div style="flex:1;font-family:\'DM Mono\',monospace;font-size:12px;color:var(--rv-text-secondary)">'+ing.name+'<span style="opacity:0.4;margin-left:6px;font-size:9px">'+ing.c100+'g/100g</span></div>';
-    html+='<input id="cook-ing-'+i+'" type="number" inputmode="decimal" placeholder="grams" min="0" max="2000" step="1" oninput="updateCookPreview(\''+recipe.id+'\')" style="width:70px;padding:8px;border-radius:8px;border:1px solid rgba(200,180,60,0.2);background:rgba(200,180,60,0.05);font-family:\'DM Mono\',monospace;font-size:13px;color:rgba(220,200,80,0.9);text-align:right;outline:none">';
-    html+='<span style="font-family:\'DM Mono\',monospace;font-size:9px;color:var(--rv-close-btn)">g</span>';
+  // Ingredient rows
+  html+='<div style="display:flex;gap:8px;'+_RV_LABEL+'padding-bottom:4px;border-bottom:1px solid rgba(255,255,255,0.05)">';
+  html+='<div style="flex:1">ingredient</div><div style="width:58px;text-align:right">carbs/100g</div><div style="width:70px;text-align:right">weight in</div><div style="width:44px;text-align:right">carbs</div><div style="width:22px"></div></div>';
+  if (be.ings.length===0) {
+    html+='<div style="'+_RV_MONO+'font-size:10px;color:var(--rv-text-dim);padding:14px 0">no ingredients yet — search below to add</div>';
+  }
+  be.ings.forEach(function(ing,i){
+    var c=(parseFloat(ing.c100)||0)*(parseFloat(ing.grams)||0)/100;
+    html+='<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.05)">';
+    html+='<div style="flex:1;min-width:0;'+_RV_MONO+'font-size:12px;color:var(--rv-text-secondary);overflow-wrap:anywhere">'+_rvEsc(ing.name)+'</div>';
+    html+='<input type="number" inputmode="decimal" value="'+(ing.c100||0)+'" min="0" max="100" step="0.1" oninput="updateBatchIng('+i+',\'c100\',this.value)" style="width:58px;'+inputCss+'border:1px solid rgba(62,180,120,0.2);background:rgba(62,180,120,0.05);color:rgba(62,180,120,0.9);font-size:12px">';
+    html+='<input id="batch-g-'+i+'" type="number" inputmode="decimal" value="'+(ing.grams||'')+'" placeholder="g" min="0" max="10000" step="1" oninput="updateBatchIng('+i+',\'grams\',this.value)" style="width:70px;'+inputCss+'border:1px solid rgba(200,180,60,0.2);background:rgba(200,180,60,0.05);color:rgba(220,200,80,0.9)">';
+    html+='<div id="batch-c-'+i+'" style="width:44px;text-align:right;'+_RV_MONO+'font-size:11px;color:rgba(255,180,80,0.8)">'+c.toFixed(1)+'</div>';
+    html+='<button onclick="removeBatchIng('+i+')" style="width:22px;background:none;border:none;cursor:pointer;color:var(--rv-text-dim);font-size:16px;padding:0">×</button>';
     html+='</div>';
   });
+
+  // Add ingredient
+  html+='<div style="position:relative;margin:10px 0 16px">';
+  html+='<input id="batch-ing-search" type="text" placeholder="+ add ingredient..." autocomplete="off" autocorrect="off" oninput="searchBatchIng(this.value)" style="width:100%;padding:9px 12px;border-radius:9px;border:1px solid var(--rv-panel-border);background:var(--rv-input-bg);'+_RV_MONO+'font-size:12px;color:var(--rv-text-secondary);outline:none;box-sizing:border-box">';
+  html+='<div id="batch-ing-results" style="display:none;position:absolute;top:100%;left:0;right:0;z-index:50;background:rgba(15,20,35,0.99);border:1px solid var(--rv-panel-border);border-radius:9px;max-height:200px;overflow-y:auto;margin-top:4px"></div>';
   html+='</div>';
 
-  // Totals preview
-  html+='<div id="cook-preview" style="padding:12px;border-radius:10px;background:var(--rv-input-bg);border:1px solid var(--rv-panel-border);margin-bottom:14px;font-family:\'DM Mono\',monospace;font-size:10px;color:var(--rv-text-muted)">enter weights above to see carb total</div>';
+  // Totals
+  html+='<div id="batch-summary" style="padding:12px 14px;border-radius:10px;background:var(--rv-input-bg);border:1px solid var(--rv-panel-border);margin-bottom:16px"></div>';
 
-  // Batch weight
-  html+='<div style="margin-bottom:16px"><div style="font-family:\'DM Mono\',monospace;font-size:8px;letter-spacing:1px;text-transform:uppercase;color:var(--rv-text-muted);margin-bottom:6px">finished dish weight (g)</div>';
-  html+='<input id="cook-batch-weight" type="number" inputmode="decimal" placeholder="weigh the whole dish" min="0" max="10000" step="1" oninput="updateCookPreview(\''+recipe.id+'\')" style="width:100%;padding:11px 14px;border-radius:9px;border:1px solid var(--rv-panel-border);background:var(--rv-input-bg);font-family:\'DM Mono\',monospace;font-size:16px;color:var(--rv-text-secondary);outline:none;box-sizing:border-box">';
-  html+='</div>';
-
-  html+='<div id="cook-ratio-preview" style="font-family:\'DM Mono\',monospace;font-size:11px;color:rgba(200,180,70,0.7);margin-bottom:16px;min-height:16px"></div>';
-
-  html+='<div style="display:flex;gap:8px">';
-  html+='<button onclick="saveCookInstance(\''+recipe.id+'\')" style="flex:1;padding:12px;border-radius:10px;border:1px solid rgba(200,180,60,0.3);background:rgba(200,180,60,0.08);font-family:\'Fraunces\',serif;font-style:italic;font-weight:200;font-size:16px;color:rgba(220,200,80,0.9);cursor:pointer">save this cook</button>';
-  html+='<button onclick="renderRecipeManager()" style="padding:12px 14px;border-radius:10px;border:1px solid var(--rv-panel-border);background:transparent;font-family:\'DM Mono\',monospace;font-size:10px;color:var(--rv-close-btn);cursor:pointer">cancel</button>';
+  // Actions
+  html+='<div style="display:flex;gap:8px;flex-wrap:wrap">';
+  html+='<button onclick="saveBatch()" style="flex:1;padding:12px;border-radius:10px;'+_RV_GOLD_BTN+_RV_SERIF+'font-size:16px">'+(be.from==='meal'?'save &amp; add to meal':'save batch')+'</button>';
+  if(!isNew) html+='<button onclick="deleteBatch()" style="padding:12px 14px;border-radius:10px;border:1px solid rgba(200,60,60,0.2);background:transparent;'+_RV_MONO+'font-size:10px;color:rgba(200,80,80,0.6);cursor:pointer">delete</button>';
+  html+='<button onclick="_batchBack()" style="padding:12px 14px;border-radius:10px;'+_RV_PLAIN_BTN+_RV_MONO+'font-size:10px">cancel</button>';
   html+='</div></div>';
 
   el.innerHTML=html;
-  window._cookingRecipeId=id;
+  _renderBatchSummary();
 }
 
-function updateCookPreview(recipeId) {
-  var recipe=RECIPES.find(function(r){return r.id===recipeId;});
-  if(!recipe) return;
-  var weights={};
-  recipe.ingredients.forEach(function(ing,i){
-    var el=document.getElementById('cook-ing-'+i);
-    weights[ing.name]=parseFloat(el&&el.value)||0;
-  });
-  var batchEl=document.getElementById('cook-batch-weight');
-  var batchW=parseFloat(batchEl&&batchEl.value)||0;
-  var calc=calcRecipeRatio(recipe,weights,batchW);
-
-  var prev=document.getElementById('cook-preview');
-  if(prev){
-    var lines=recipe.ingredients.map(function(ing,i){
-      var g=weights[ing.name]||0;
-      var c=g?Math.round(ing.c100*g/100*10)/10:0;
-      return ing.name+(g?' '+g+'g → '+c+'g carbs':'');
-    }).filter(function(l){return l.indexOf('→')>-1;});
-    prev.innerHTML=lines.length?
-      lines.join('<br>')+'<br><strong style="color:rgba(255,200,60,0.8)">total: '+calc.totalCarbs.toFixed(1)+'g carbs</strong>':
-      'enter weights above to see carb total';
+function _renderBatchSummary() {
+  var box=document.getElementById('batch-summary');
+  var be=window._batchEdit;
+  if(!box||!be) return;
+  var calc=calcBatchRatio(be.ings);
+  if (calc.totalWeight<=0) {
+    box.innerHTML='<div style="'+_RV_MONO+'font-size:10px;color:var(--rv-text-muted)">enter the weight of each ingredient going in</div>';
+    return;
   }
-  var rp=document.getElementById('cook-ratio-preview');
-  if(rp && batchW>0 && calc.totalCarbs>0){
-    rp.textContent='ratio: '+calc.ratio.toFixed(3)+'g carbs per gram · 100g portion = '+Math.round(calc.ratio*100)+'g carbs';
-  } else if(rp) {
-    rp.textContent='';
-  }
+  var per100=calc.ratio*100;
+  box.innerHTML =
+    '<div style="display:flex;justify-content:space-between;'+_RV_MONO+'font-size:10px;color:var(--rv-text-muted);margin-bottom:6px">' +
+      '<span>weight in: <b style="color:var(--rv-text-secondary)">'+Math.round(calc.totalWeight)+'g</b></span>' +
+      '<span>carbs: <b style="color:rgba(255,180,80,0.9)">'+calc.totalCarbs.toFixed(1)+'g</b></span>' +
+    '</div>' +
+    '<div style="font-family:\'Fraunces\',serif;font-weight:200;font-size:26px;color:rgba(220,200,80,0.95)">'+per100.toFixed(1)+'<span style="'+_RV_MONO+'font-size:10px;color:rgba(200,180,70,0.7)"> g carbs per 100g served</span></div>' +
+    '<div style="'+_RV_MONO+'font-size:9px;color:var(--rv-text-dim);margin-top:4px">e.g. 150g portion = '+(calc.ratio*150).toFixed(0)+'g carbs · 250g = '+(calc.ratio*250).toFixed(0)+'g</div>';
 }
 
-function saveCookInstance(recipeId) {
-  var recipe=RECIPES.find(function(r){return r.id===recipeId;});
+function updateBatchIng(i, field, val) {
+  var be=window._batchEdit;
+  if(!be||!be.ings[i]) return;
+  var v=parseFloat(val);
+  be.ings[i][field]= isNaN(v)||v<0 ? 0 : v;
+  var ing=be.ings[i];
+  var cell=document.getElementById('batch-c-'+i);
+  if(cell) cell.textContent=((parseFloat(ing.c100)||0)*(parseFloat(ing.grams)||0)/100).toFixed(1);
+  _renderBatchSummary();
+}
+
+function removeBatchIng(i) {
+  var be=window._batchEdit;
+  if(!be) return;
+  be.ings.splice(i,1);
+  renderBatchEditor();
+}
+
+function searchBatchIng(q) {
+  var res=document.getElementById('batch-ing-results');
+  if(!res) return;
+  if(!q||q.length<1){res.style.display='none';return;}
+  res.style.display='block';
+  res.innerHTML=_ingSearchHTML(q, 'pickBatchIng', 'addBatchIngCustom');
+}
+
+function pickBatchIng(k) {
+  var f=(window._ingSearchMatches||[])[k];
+  if(f) _addBatchIng(f.name, f.c100, f.gi);
+}
+
+function addBatchIngCustom() {
+  var inp=document.getElementById('batch-ing-search');
+  var name=(inp&&inp.value||'').trim();
+  if(!name) return;
+  // Added with 0 carbs/100g — the carbs/100g box is editable right in the row
+  _addBatchIng(name, 0, _giFromNameRegex(name));
+  showToast('set carbs/100g for '+name+'\n(0 for meat, eggs, water)');
+}
+
+function _addBatchIng(name, c100, gi) {
+  var be=window._batchEdit;
+  if(!be) return;
+  be.ings.push({name:name, c100:c100||0, gi:gi||55, grams:0});
+  renderBatchEditor();
+  var g=document.getElementById('batch-g-'+(be.ings.length-1));
+  if(g) g.focus();
+}
+
+function _batchBack() {
+  var be=window._batchEdit;
+  window._batchEdit=null;
+  if(be && be.from==='meal') {
+    var r=RECIPES.find(function(x){return x.id===be.recipeId;});
+    if(r && r.instances && r.instances.length) pickRecipeForMeal(be.recipeId);
+    else closeRecipeManager();
+    return;
+  }
+  renderRecipeManager();
+}
+
+function saveBatch() {
+  var be=window._batchEdit;
+  if(!be) return;
+  var recipe=RECIPES.find(function(r){return r.id===be.recipeId;});
   if(!recipe) return;
-  var weights={};
-  recipe.ingredients.forEach(function(ing,i){
-    var el=document.getElementById('cook-ing-'+i);
-    weights[ing.name]=parseFloat(el&&el.value)||0;
+  var ings=be.ings.filter(function(i){ return (parseFloat(i.grams)||0)>0; }).map(function(i){
+    return {name:i.name, c100:parseFloat(i.c100)||0, gi:i.gi||55, grams:parseFloat(i.grams)||0};
   });
-  var batchEl=document.getElementById('cook-batch-weight');
-  var batchW=parseFloat(batchEl&&batchEl.value)||0;
-  if(batchW<=0){showToast('enter the finished dish weight');return;}
-  var calc=calcRecipeRatio(recipe,weights,batchW);
-  if(calc.totalCarbs<=0){showToast('enter at least one ingredient weight');return;}
+  var calc=calcBatchRatio(ings);
+  if(calc.totalWeight<=0){showToast('enter the weight of each ingredient');return;}
+  if(calc.totalCarbs<=0){showToast('no carbs in this batch\ncheck carbs/100g');return;}
 
   if(!recipe.instances) recipe.instances=[];
-  recipe.instances.push({
-    date:Date.now(), weights:weights, batchWeight:batchW,
-    totalCarbs:calc.totalCarbs, ratio:calc.ratio,
-    cooked_by:_thisPersonId||'unknown',
+  var prev = be.instIdx>=0 ? recipe.instances[be.instIdx] : null;
+  var inst = {
+    id:          (prev && prev.id) || ('batch_'+Date.now().toString(36)),
+    date:        prev ? prev.date : Date.now(),
+    ingredients: ings,
+    totalWeight: calc.totalWeight,
+    totalCarbs:  calc.totalCarbs,
+    ratio:       calc.ratio,
+    ratioBasis:  'input',
+    cooked_by:   (prev && prev.cooked_by) || _thisPersonId || 'unknown',
+  };
+  if (prev) inst.edited_at = Date.now();
+  if (prev) recipe.instances[be.instIdx] = inst;
+  else recipe.instances.push(inst);
+
+  // Teach the recipe any new ingredients so future batches start with them
+  ings.forEach(function(i){
+    if(!recipe.ingredients.some(function(r){return r.name===i.name;})) {
+      recipe.ingredients.push({name:i.name, c100:i.c100, gi:i.gi});
+    }
   });
+
   saveRecipes();
-  showToast(recipe.name+'\nratio: '+calc.ratio.toFixed(3)+'g/g saved');
-  renderRecipeManager();
+  window._batchEdit=null;
+  showToast(recipe.name+'\n'+(calc.ratio*100).toFixed(1)+'g carbs/100g saved');
+  if(be.from==='meal') {
+    closeRecipeManager();
+    _addBatchToMeal(recipe, inst);
+  } else {
+    renderRecipeManager();
+  }
+}
+
+function deleteBatch() {
+  var be=window._batchEdit;
+  if(!be||be.instIdx<0) return;
+  var recipe=RECIPES.find(function(r){return r.id===be.recipeId;});
+  if(!recipe) return;
+  var inst=recipe.instances[be.instIdx];
+  if(!confirm('Delete the '+_batchDateStr(inst.date)+' batch of '+recipe.name+'?')) return;
+  recipe.instances.splice(be.instIdx,1);
+  saveRecipes();
+  _batchBack();
+}
+
+// ── ADD FOOD → RECIPE ──────────────────────────────────────────────────
+// Tapping a recipe from "add to the flow" asks: new batch or existing batch?
+function pickRecipeForMeal(recipeId) {
+  var recipe=RECIPES.find(function(r){return r.id===recipeId;});
+  if(!recipe) return;
+  var insts=recipe.instances||[];
+  if(insts.length===0) { openBatchEditor(recipeId,-1,'meal'); return; }
+  var el=_ensureRecipeOverlay();
+  window._batchEdit=null;
+
+  var html='<div style="max-width:480px;margin:0 auto;padding:48px 20px 60px">';
+  html+='<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">';
+  html+='<div style="'+_RV_SERIF+'font-size:22px;color:rgba(200,180,80,0.9)">'+_rvEsc(recipe.name)+'</div>';
+  html+='<button onclick="closeRecipeManager()" style="background:none;border:none;cursor:pointer;font-size:24px;color:var(--rv-text-muted);padding:4px 8px;line-height:1">×</button>';
+  html+='</div>';
+  html+='<div style="'+_RV_MONO+'font-size:10px;color:var(--rv-close-btn);margin-bottom:20px">new batch, or one already cooked?</div>';
+
+  html+='<button onclick="openBatchEditor(\''+recipe.id+'\',-1,\'meal\')" style="width:100%;text-align:left;padding:14px 16px;border-radius:12px;'+_RV_GOLD_BTN+'margin-bottom:22px">';
+  html+='<div style="'+_RV_SERIF+'font-size:18px">+ new batch</div>';
+  html+='<div style="'+_RV_MONO+'font-size:9px;color:rgba(200,180,70,0.6);margin-top:3px">starts from the last batch\'s amounts — edit what changed</div>';
+  html+='</button>';
+
+  html+='<div style="'+_RV_LABEL+'margin-bottom:4px">existing batch</div>';
+  for (var k=insts.length-1, n=0; k>=0 && n<8; k--, n++) {
+    html+=_batchRowHTML(recipe, k, 'useBatchForMeal(\''+recipe.id+'\','+k+')', 'openBatchEditor(\''+recipe.id+'\','+k+',\'meal\')');
+  }
+  html+='</div>';
+  el.innerHTML=html;
+}
+
+function useBatchForMeal(recipeId, idx) {
+  var recipe=RECIPES.find(function(r){return r.id===recipeId;});
+  if(!recipe||!recipe.instances||!recipe.instances[idx]) return;
+  closeRecipeManager();
+  _addBatchToMeal(recipe, recipe.instances[idx]);
+}
+
+// Add a batch to the current meal as a food whose carbs/100g = batch ratio.
+// Grams start at 0 so nothing counts until the served portion is weighed.
+function _addBatchToMeal(recipe, inst) {
+  if(!inst || !(inst.ratio>0)) { showToast('this batch has no carb ratio'); return; }
+  var gi = _batchGI(inst.ingredients || recipe.ingredients.map(function(i){
+    return {c100:i.c100, gi:i.gi, grams:(inst.weights||{})[i.name]||0};
+  }));
+  var food = {
+    name:     recipe.name+' · '+_batchDateStr(inst.date),
+    c100:     inst.ratio*100,
+    gi:       gi,
+    cat:      'recipe',
+    recipeId: recipe.id,
+    batchId:  inst.id || inst.date,
+  };
+  var _b=document.getElementById('in-bolus'); if(_b && _b.value!=='') _bolusVal=_b.value;
+  _mealItems.push({food:food, grams:0, carbs:0});
+  var fs=document.getElementById('food-search'); if(fs) fs.value='';
+  var fr=document.getElementById('food-results'); if(fr) fr.style.display='none';
+  if (typeof renderSheet==='function' && _sheetMode==='meal') renderSheet();
+  showToast('weigh the portion\nenter grams served');
+}
+
+// "cookbook" row in the add-food sheet
+function _cookbookChipsHTML() {
+  var chips = RECIPES.map(function(r){
+    var ratio=getLatestRatio(r);
+    return '<button onclick="pickRecipeForMeal(\''+r.id+'\')" style="padding:6px 12px;border-radius:10px;border:1px solid rgba(200,180,60,0.3);background:rgba(200,180,60,0.08);'+_RV_MONO+'font-size:10px;color:rgba(220,200,80,0.85);cursor:pointer;white-space:nowrap;touch-action:manipulation">' +
+      _rvEsc(r.name) + (ratio?' · '+(ratio*100).toFixed(0)+'g/100g':'') + '</button>';
+  }).join('');
+  return '<div style="padding:0 18px;margin-bottom:12px">' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">' +
+      '<div style="'+_RV_MONO+'font-size:9px;color:rgba(180,200,220,0.55);letter-spacing:1px;text-transform:uppercase">cookbook</div>' +
+      '<button onclick="openRecipeManager()" style="background:none;border:none;cursor:pointer;'+_RV_MONO+'font-size:9px;color:rgba(200,180,70,0.75);padding:2px 0;touch-action:manipulation">open cookbook →</button>' +
+    '</div>' +
+    (chips ? '<div style="display:flex;flex-wrap:wrap;gap:5px">'+chips+'</div>' : '<div style="'+_RV_MONO+'font-size:9px;color:var(--rv-text-dim)">no recipes yet</div>') +
+  '</div>';
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -8612,6 +8921,9 @@ function renderSheet() {
       '<input type="file" id="food-photo-input" accept="image/*" capture="environment" style="display:none" onchange="handleFoodPhoto(this)">' +
     '</div>' +
 
+    // Cookbook — recipes (new batch / existing batch)
+    _cookbookChipsHTML() +
+
     // Meal items
     (itemsHTML ? '<div style="padding:0 18px;margin-bottom:10px">' +
       '<div style="font-family:\'DM Mono\',monospace;font-size:9px;color:rgba(180,200,220,0.6);letter-spacing:1px;text-transform:uppercase;margin-bottom:6px">' +
@@ -8689,7 +9001,8 @@ function _debouncedSearchFood(q) {
   var all = FOOD_LIBRARY.slice();
   var ql = q.toLowerCase();
   var matches = q && q.length >= 1 ? all.filter(function(f){ return f.name.toLowerCase().indexOf(ql) >= 0; }).slice(0,8) : [];
-  if (matches.length > 0) {
+  var recipeHit = q && q.length >= 1 && RECIPES.some(function(r){ return r.name.toLowerCase().indexOf(ql) >= 0; });
+  if (matches.length > 0 || recipeHit) {
     // Results exist — show immediately, no debounce needed
     searchFood(q);
   } else if (!q || q.length < 1) {
@@ -8709,8 +9022,20 @@ function searchFood(q) {
   // Combine DB + library
   var all = FOOD_LIBRARY.slice();
   var matches = all.filter(function(f) { return f.name.toLowerCase().indexOf(ql) >= 0; }).slice(0, 8);
+  var rMatches = RECIPES.filter(function(r) { return r.name.toLowerCase().indexOf(ql) >= 0; }).slice(0, 4);
+  var recipeHtml = rMatches.map(function(r) {
+    var ratio = getLatestRatio(r);
+    return '<div onclick="document.getElementById(\'food-results\').style.display=\'none\';pickRecipeForMeal(\'' + r.id + '\')" style="padding:10px 14px;cursor:pointer;' +
+      'border-bottom:1px solid rgba(255,255,255,0.07);display:flex;justify-content:space-between;align-items:center">' +
+      '<div>' +
+        '<div style="font-family:\'DM Mono\',monospace;font-size:12px;color:rgba(220,200,80,0.9)">' + _rvEsc(r.name) + '</div>' +
+        '<div style="font-family:\'DM Mono\',monospace;font-size:9px;color:rgba(200,180,70,0.6);">cookbook · ' + (ratio ? (ratio*100).toFixed(1) + 'g carbs/100g' : 'no batches yet') + '</div>' +
+      '</div>' +
+      '<div style="font-size:10px;color:rgba(200,180,70,0.6);font-family:\'DM Mono\',monospace">recipe</div>' +
+    '</div>';
+  }).join('');
 
-  if (matches.length === 0) {
+  if (matches.length === 0 && rMatches.length === 0) {
     // No match — show a clear prompt row; user taps to open the add-food modal.
     // Don't auto-open — too surprising if they just paused mid-type.
     results.style.display = 'block';
@@ -8746,7 +9071,7 @@ function searchFood(q) {
     ? '<div onclick="addCustomFood(\'' + q.replace(/'/g,"\\'") + '\')" style="padding:9px 14px;cursor:pointer;border-top:1px solid rgba(255,255,255,0.05);font-family:\'DM Mono\',monospace;font-size:10px;color:rgba(130,160,220,0.6)">+ add &#8220;' + q + '&#8221; as new food</div>'
     : '';
 
-  results.innerHTML = matchHtml + addExactRow;
+  results.innerHTML = recipeHtml + matchHtml + addExactRow;
 }
 
 // ── Prevent non-numeric input on number fields (fixes letter entry on iOS) ──
@@ -10136,7 +10461,7 @@ function loadMealHistory(idx) {
     var all  = FOOD_LIBRARY.slice();
     var food = null;
     for (var i=0; i<all.length; i++) { if (all[i].name === item.name) { food=all[i]; break; } }
-    if (!food) food = {name:item.name, c100:0, gi:55, cat:'saved'};
+    if (!food) food = {name:item.name, c100:(item.grams>0 ? item.carbs/item.grams*100 : 0), gi:item.gi||55, cat:'saved'};
     return {food:food, grams:item.grams, carbs:item.carbs};
   });
   renderSheet();
