@@ -111,12 +111,41 @@ ${bodyContent}
 ${js}
 </script>
 <script src="backfill.js"></script>
+<script>
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function(){});
+</script>
 </body>
 </html>`;
 
 fs.writeFileSync(path.join(DIST, 'index.html'), html);
 fs.copyFileSync(path.join(ROOT, 'backfill.js'), path.join(DIST, 'backfill.js'));
 console.log('✓ backfill.js copied to dist/');
+// ── Offline support: service worker, manifest, icons ─────────────────────
+fs.writeFileSync(path.join(DIST, 'sw.js'),
+  fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8').replace(/__BUILD_ID__/g, buildId));
+fs.copyFileSync(path.join(ROOT, 'manifest.webmanifest'), path.join(DIST, 'manifest.webmanifest'));
+fs.mkdirSync(path.join(DIST, 'icons'), { recursive: true });
+for (const f of fs.readdirSync(path.join(ROOT, 'icons'))) {
+  fs.copyFileSync(path.join(ROOT, 'icons', f), path.join(DIST, 'icons', f));
+}
+console.log('✓ sw.js, manifest, icons');
+
+// ── School app (TA phone) → dist/school/index.html, single file ──────────
+{
+  const SD = path.join(ROOT, 'school');
+  const out = path.join(DIST, 'school');
+  fs.mkdirSync(out, { recursive: true });
+  let page = fs.readFileSync(path.join(SD, 'index.html'), 'utf8');
+  const sCss = fs.readFileSync(path.join(SD, 'school.css'), 'utf8');
+  const sJs  = fs.readFileSync(path.join(SD, 'school.js'), 'utf8');
+  page = page.replace('<link rel="stylesheet" href="school.css">', () => `<style>\n${sCss}\n</style>`);
+  page = page.replace('<script src="school.js"></script>', () => `<script>\n${sJs}\n</script>`);
+  page = page.replace('</body>', `<!-- build ${buildId} -->\n</body>`);
+  fs.writeFileSync(path.join(out, 'index.html'), page);
+  fs.copyFileSync(path.join(SD, 'manifest.webmanifest'), path.join(out, 'manifest.webmanifest'));
+  console.log(`✓ dist/school/index.html: ${(page.length/1024).toFixed(0)}KB`);
+}
+
 const kb = (html.length/1024).toFixed(0);
 console.log(`✓ dist/index.html: ${kb}KB  [build ${buildId}]`);
 console.log(`  history: ${JSON.parse(history).length} entries`);

@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Oskar at School</title>
+<meta name="theme-color" content="#060a16">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Oskar School">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="../icons/school-192.png" type="image/png">
+<link rel="apple-touch-icon" href="../icons/school-180.png">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:wght@300&family=DM+Mono:wght@400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="school.css">
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">Oskar <small>at school</small></div>
+    <button class="sync" id="sync" onclick="S.syncNow(true)">…</button>
+  </div>
+
+  <div class="hero">
+    <div class="bgbox">
+      <div class="bgnum bg-none" id="bgnum">—<span class="arrow" id="bgarrow"></span></div>
+      <div class="bgmeta" id="bgmeta">waiting for CGM…</div>
+    </div>
+    <div class="mana">
+      <div><b class="c-ins" id="iob">0.0u</b><span>insulin working</span></div>
+      <div><b class="c-carb" id="cob">0g</b><span>carbs left</span></div>
+    </div>
+  </div>
+
+  <div class="river"><canvas id="river"></canvas></div>
+
+  <div id="banners"></div>
+
+  <div class="tiles">
+    <button class="tile prick" onclick="S.openPrick()"><div class="ic">🩸</div><div><div class="t">Finger prick</div><div class="s">type the meter number</div></div></button>
+    <button class="tile snack" onclick="S.openSnack()"><div class="ic">🍎</div><div><div class="t">Break snack</div><div class="s" id="snack-sub">pick what he's eating</div></div></button>
+    <button class="tile check" onclick="S.openCheck()"><div class="ic">🍬</div><div><div class="t">Jelly beans?</div><div class="s" id="check-sub">check before lunch</div></div></button>
+    <button class="tile lunch" id="lunch-tile" onclick="S.openLunch()"><div class="ic">🥪</div><div><div class="t">Lunch</div><div class="s" id="lunch-sub">not packed yet</div></div></button>
+    <button class="tile hypo" onclick="S.openHypo()"><div class="ic">⚠️</div><div><div class="t">Low / hypo</div><div class="s">shaky, pale, under 4 — tap here</div></div></button>
+  </div>
+
+  <h3>Today</h3>
+  <div class="log" id="log"></div>
+
+  <p class="small" id="foot" style="margin-top:22px"></p>
+</div>
+
+<button class="orb" id="orb" aria-label="more">✦</button>
+<div class="toast" id="toast"></div>
+
+<script src="school.js"></script>
+</body>
+</html>

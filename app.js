@@ -230,11 +230,20 @@ async function _sbFetch(path, opts) {
     'Authorization': 'Bearer ' + SUPABASE_ANON_KEY,
     'Prefer':        opts.prefer || 'return=minimal',
   };
-  var r = await fetch(url, {
-    method:  opts.method || 'GET',
-    headers: Object.assign(headers, opts.headers || {}),
-    body:    opts.body ? JSON.stringify(opts.body) : undefined,
-  });
+  var _method = opts.method || 'GET';
+  var r;
+  try {
+    r = await fetch(url, {
+      method:  _method,
+      headers: Object.assign(headers, opts.headers || {}),
+      body:    opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch (netErr) {
+    // No signal / offline — park writes in the outbox so nothing is lost.
+    // Replayed in order by _flushOutbox() on reconnect and on every sync.
+    if (_method !== 'GET' && !opts._fromOutbox && !opts._noQueue) _outboxAdd(path, opts);
+    throw new Error('offline: ' + (netErr && netErr.message || 'network error'));
+  }
   if (!r.ok) {
     var txt = await r.text().catch(function(){ return ''; });
     throw new Error('Supabase ' + r.status + ': ' + txt.slice(0, 120));
@@ -243,6 +252,56 @@ async function _sbFetch(path, opts) {
   const txt2 = await r.text();
   if (!txt2 || txt2.trim() === '') return null;
   try { return JSON.parse(txt2); } catch(e) { return null; }
+}
+
+// ── OFFLINE OUTBOX ─────────────────────────────────────────────────────
+// Every Supabase write that fails because there is no connection is stored
+// here (localStorage 'river_outbox') and replayed FIFO when signal returns.
+// Writes are upserts/patches keyed on t, so a replay that overlaps a later
+// normal sync is harmless.
+var OUTBOX_KEY = 'river_outbox';
+function _outboxLoad() {
+  try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch(e) { return []; }
+}
+function _outboxSave(q) {
+  try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(q.slice(-2000))); } catch(e) {}
+}
+function _outboxAdd(path, opts) {
+  var q = _outboxLoad();
+  var sig = (opts.method || '') + ' ' + path + ' ' + JSON.stringify(opts.body || null);
+  if (q.some(function(j){ return (j.method + ' ' + j.path + ' ' + JSON.stringify(j.body || null)) === sig; })) return;
+  q.push({ path: path, method: opts.method, prefer: opts.prefer || null,
+           headers: opts.headers || null, body: opts.body || null, queuedAt: Date.now() });
+  _outboxSave(q);
+  _updateSyncIndicator && _updateSyncIndicator();
+}
+function _outboxCount() { return _outboxLoad().length; }
+var _outboxFlushing = false;
+async function _flushOutbox() {
+  if (_outboxFlushing || !SUPABASE_READY) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  _outboxFlushing = true;
+  try {
+    var q = _outboxLoad();
+    while (q.length) {
+      var job = q[0];
+      try {
+        await _sbFetch(job.path, { method: job.method, prefer: job.prefer || undefined,
+          headers: job.headers || undefined, body: job.body || undefined, _fromOutbox: true });
+      } catch (e) {
+        if (/^offline:/.test(e.message)) break;   // still no signal — try later
+        // Server rejected it (4xx/5xx) — drop rather than block the queue forever
+        console.warn('[outbox] dropped job', job.method, job.path, e.message);
+      }
+      q.shift();
+      _outboxSave(q);
+    }
+  } finally { _outboxFlushing = false; }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', function() {
+    _flushOutbox().then(function(){ if (typeof syncNow === 'function') syncNow(true); });
+  });
 }
 
 // ── PUSH: local events → Supabase ─────────────────────────────────────
@@ -267,6 +326,7 @@ async function syncPushEvents(events) {
       method:  'POST',
       prefer:  'resolution=merge-duplicates,return=minimal',
       body:    rows,
+      _noQueue: true, // local:true events are re-pushed by every sync
     });
   } catch(e) {
     if (e.message.includes('42P10') || e.message.includes('no unique')) {
@@ -293,6 +353,7 @@ async function syncPushReadings(readings) {
     method: 'POST',
     prefer: 'resolution=ignore-duplicates,return=minimal',
     body:   rows,
+    _noQueue: true,
   });
 }
 
@@ -404,6 +465,7 @@ async function syncNow(silent) {
   _updateSyncIndicator();
 
   try {
+    await _flushOutbox();
     // Push all locally-logged events — local:true means logged on this device.
     // Upsert on Supabase handles duplicates. Always push regardless of _lastSyncT.
     var localEvents = LOGGED_EVENTS.filter(function(e){ return e.local === true; });
@@ -526,7 +588,9 @@ function _updateSyncIndicator() {
   };
   el.textContent = labels[_syncState] || '';
   el.style.color = colors[_syncState] || colors.idle;
-  el.title = _syncError || (_syncState === 'ok' ? 'synced ' + new Date(_lastSyncT).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}) : _syncState);
+  var _pend = _outboxCount();
+  if (_pend > 0) { el.textContent = '⇡' + _pend; el.style.color = 'rgba(230,170,60,0.8)'; }
+  el.title = (_pend > 0 ? _pend + ' change(s) waiting for signal · ' : '') + (_syncError || (_syncState === 'ok' ? 'synced ' + new Date(_lastSyncT).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}) : _syncState));
 }
 
 // ── SETTINGS UI — Supabase config in the settings screen ──────────────
@@ -12860,6 +12924,7 @@ function openOrbRadialMenu(pressX) {
     { label: 'basal',      icon: '▬', fn: 'openBasalLog()',       col: 'rgba(40,200,160,0.9)'  },
     { label: 'patterns',   icon: '◑', fn: 'openPatternExplorer()', col: 'rgba(160,120,240,0.9)' },
     { label: 'whisper',    icon: '◌', fn: 'openWhisper()',        col: 'rgba(140,200,180,0.9)' },
+    { label: 'school',     icon: '✎', fn: 'openSchoolMenu()',     col: 'rgba(242,160,61,0.9)'  },
   ];
   if (_activeDemoId) {
     // In demo mode: replace whisper with scenarios switcher
@@ -12962,6 +13027,43 @@ function openOrbRadialMenu(pressX) {
   el.appendChild(lbl);
 
   document.body.appendChild(el);
+}
+
+// ── SCHOOL APP LINKS — pack lunch + TA phone setup ─────────────────────
+// The school app lives at ./school/ (built from school/ by build.js).
+function _schoolSetupLink() {
+  var cfg = loadCGMConfig();
+  var c = {};
+  if (cfg && cfg.sourceId === 'nightscout' && cfg.fields) { c.nsUrl = cfg.fields.url || ''; c.nsToken = cfg.fields.token || ''; }
+  var base = location.href.replace(/[#?].*$/, '').replace(/index\.html$/, '').replace(/\/?$/, '/');
+  return base + 'school/#setup=' + encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(c)))));
+}
+function openSchoolMenu() {
+  var ex = document.getElementById('school-menu-overlay'); if (ex) ex.remove();
+  var el = document.createElement('div');
+  el.id = 'school-menu-overlay';
+  el.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(3,5,18,0.75);display:flex;align-items:center;justify-content:center;padding:16px';
+  var btn = 'display:block;width:100%;margin-top:10px;padding:14px;border-radius:12px;font-family:\'DM Mono\',monospace;font-size:12px;letter-spacing:1px;text-transform:uppercase;cursor:pointer;';
+  el.innerHTML = '<div style="width:100%;max-width:340px;background:rgba(8,12,28,0.96);border:1px solid rgba(242,160,61,0.3);border-radius:18px;padding:20px">' +
+    '<div style="font-family:\'DM Mono\',monospace;font-size:10px;letter-spacing:1.5px;text-transform:uppercase;color:rgba(242,160,61,0.8);margin-bottom:6px">school</div>' +
+    '<div style="font-size:13px;color:rgba(200,220,240,0.6);line-height:1.5">Pack today\'s (or tomorrow\'s) lunch so it appears on the TA\'s phone, or send the TA a one-tap setup link.</div>' +
+    '<button id="sch-pack" style="' + btn + 'background:rgba(242,160,61,0.15);border:1px solid rgba(242,160,61,0.5);color:rgba(255,200,120,0.95)">pack lunch</button>' +
+    '<button id="sch-open" style="' + btn + 'background:transparent;border:1px solid rgba(255,255,255,0.12);color:rgba(200,220,240,0.7)">open school app</button>' +
+    '<button id="sch-link" style="' + btn + 'background:transparent;border:1px solid rgba(255,255,255,0.12);color:rgba(200,220,240,0.7)">TA phone setup link</button>' +
+    '<div style="font-size:10px;color:rgba(200,220,240,0.35);margin-top:10px;line-height:1.4">The setup link includes the CGM token — only send it to the TA.</div>' +
+    '<button id="sch-close" style="' + btn + 'background:none;border:none;color:rgba(200,220,240,0.35)">close</button></div>';
+  document.body.appendChild(el);
+  var base = location.href.replace(/[#?].*$/, '').replace(/index\.html$/, '').replace(/\/?$/, '/');
+  el.addEventListener('click', function(e){ if (e.target === el) el.remove(); });
+  document.getElementById('sch-close').onclick = function(){ el.remove(); };
+  document.getElementById('sch-pack').onclick = function(){ el.remove(); window.open(base + 'school/#pack', '_blank'); };
+  document.getElementById('sch-open').onclick = function(){ el.remove(); window.open(base + 'school/', '_blank'); };
+  document.getElementById('sch-link').onclick = function(){
+    var link = _schoolSetupLink();
+    if (navigator.share) { navigator.share({ title: 'Oskar at school — setup', url: link }).catch(function(){}); return; }
+    (navigator.clipboard ? navigator.clipboard.writeText(link) : Promise.reject()).then(
+      function(){ showToast('setup link copied'); }, function(){ prompt('Copy this link', link); });
+  };
 }
 
 function closeOrbRadialMenu() {
@@ -16796,6 +16898,8 @@ async function _loadTreatmentSettings() {
           show_hypo_timer:     r.show_hypo_timer     ?? true,
           show_correction_timer: r.show_correction_timer ?? true,
         });
+        // Cache so an offline cold-start doses with the real ratios, not defaults
+        try { localStorage.setItem('river_treatment', JSON.stringify(_TREATMENT)); } catch(e) {}
         return;
       }
     } catch(e) { console.warn('[treatment] therapy_history load failed:', e.message); }
